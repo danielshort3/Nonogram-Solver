@@ -1,0 +1,27 @@
+{
+  "seed": 42,
+  "candidates": 1368,
+  "unique_puzzles": 1000,
+  "solutions_sha256": "f9485ceb829d4666e237648e3f58d8a42dea8d3ba8ce85d91b39cc1a5b3537a9",
+  "checkpoint_sha256": "9a78021b83097d9a2ffd3396060631416222e5f77dedb710f3fea1ea4f3c0112",
+  "torch": "2.15.0+cpu",
+  "numpy": "2.5.4",
+  "policy": "greedy, no repeats, 25 moves, no feedback",
+  "policy_solved": 0,
+  "policy_wilson_95": [
+    0.0,
+    0.00382676
+  ],
+  "correct_cells": 12373,
+  "cells": 25000,
+  "line_propagation_solved": 986,
+  "propagation_wilson_95": [
+    0.97663797,
+    0.99164242
+  ],
+  "exact_solver_solved": 1000,
+  "exact_wilson_95": [
+    0.99617324,
+    1.0
+  ]
+}

@@ -3,7 +3,7 @@
    ░ Modern "Superhero" theme (dark, accessible colours)
    ░ Side panel now includes a striped progress-bar & legend for quick orientation
    ░ Solution view is collapsible so newcomers focus on the puzzle first
-   ░ Internals (agent, environment) unchanged → solver logic identical
+   ░ Uses the same no-feedback greedy policy as the CPU benchmark
 """
 
 import glob
@@ -13,8 +13,9 @@ from functools import partial
 
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from benchmark import clues
+from checkpoint import read_checkpoint
+from policy import Policy
 import torch.optim as optim
 import tkinter as tk
 import tkinter.ttk as ttk
@@ -67,85 +68,25 @@ def pad_clue(clue: list[int], max_len: int):
 
 
 # ---------------------------------------------------------------
-#  Model definition – identical to previous version
+#  Inference uses the checkpoint architecture shared with benchmark.py.
 # ---------------------------------------------------------------
-
-class ClueTransformer(nn.Module):
-    def __init__(self, grid: int, max_len: int, vocab: int, heads: int, layers: int, dim: int):
-        super().__init__()
-        self.embed = nn.Embedding(vocab + 1, dim)
-        self.pos_enc = nn.Parameter(torch.randn(1, max_len * grid, dim))
-        block = nn.TransformerEncoderLayer(dim, heads, batch_first=True)
-        self.xf = nn.TransformerEncoder(block, layers)
-
-    def forward(self, x):  # (B, grid, max_len)
-        b, g, l = x.shape
-        x = x.view(b, -1)
-        e = self.embed(x)
-        # positional enc up-/down-sample if required
-        if self.pos_enc.size(1) < e.size(1):
-            self.pos_enc = nn.Parameter(torch.randn(1, e.size(1), e.size(-1), device=e.device))
-        e = e + self.pos_enc[:, : e.size(1)]
-        return self.xf(e)
-
-
-class PolicyNetwork(nn.Module):
-    def __init__(self, grid: int, max_len: int, vocab: int):
-        super().__init__()
-        self.grid = grid
-        # board branch (conv->FC)
-        self.conv1 = nn.Conv2d(1, 4, 3, padding=1)
-        self.conv2 = nn.Conv2d(4, 8, 3, padding=1)
-        self.fc1 = nn.Linear(8 * grid * grid, 16)
-        # clue branches
-        self.row_trans = ClueTransformer(grid, max_len, vocab, heads=2, layers=1, dim=16)
-        self.col_trans = ClueTransformer(grid, max_len, vocab, heads=2, layers=1, dim=16)
-        # fusion & output
-        self.fc2 = nn.Linear(16 * 3, 32)
-        self.fc3 = nn.Linear(32, grid * grid * 2)  # two choices per cell (fill / empty)
-
-    def forward(self, s, r, c):
-        s = s.to(device)
-        r = r.to(device)
-        c = c.to(device)
-
-        x = F.relu(self.conv1(s.unsqueeze(1).float()))
-        x = F.relu(self.conv2(x))
-        x = x.view(-1, 8 * self.grid * self.grid)
-        x = F.relu(self.fc1(x))
-
-        r = self.row_trans(r).mean(1)
-        c = self.col_trans(c).mean(1)
-        x = torch.cat((x, r, c), dim=1)
-
-        x = F.relu(self.fc2(x))
-        x = self.fc3(x)
-        return x.view(-1, self.grid * self.grid, 2)
-
 
 class NonogramAgent:
     def __init__(self, grid: int, max_len: int, vocab: int):
-        self.net = PolicyNetwork(grid, max_len, vocab).to(device)
+        if (grid, max_len, vocab) != (5, 3, 5):
+            raise ValueError("The supplied checkpoint is for 5x5 boards")
+        self.net = Policy().to(device).eval()
         self.opt = optim.Adam(self.net.parameters(), lr=1e-3)
         self.grid = grid
 
+    @torch.inference_mode()
     def select_actions(self, state, row, col):
-        """Sample one action per board cell from the learned policy."""
-        state_t = torch.tensor(state, dtype=torch.float32)
-        row_t = torch.tensor(row, dtype=torch.long)
-        col_t = torch.tensor(col, dtype=torch.long)
-        logits = self.net(state_t, row_t, col_t)
-        probs = torch.softmax(logits.view(state_t.size(0), -1), dim=-1)
-        dist = torch.distributions.Categorical(probs)
-        flat = dist.sample()
-
-        actions = []
-        for idx in flat:
-            idx = idx.item()
-            pos = idx // 2
-            val = idx % 2
-            actions.append((pos // self.grid, pos % self.grid, val))
-        return actions
+        batch = len(state)
+        states = torch.as_tensor(state, dtype=torch.float32, device=device).view(batch, 25)
+        rows = self.net.row_trans(torch.as_tensor(row, device=device).long().view(batch, 15))
+        cols = self.net.col_trans(torch.as_tensor(col, device=device).long().view(batch, 15))
+        actions = self.net.choose(states, rows, cols).tolist()
+        return [(a // 10, (a // 2) % 5, a % 2) for a in actions]
 
 
 # ---------------------------------------------------------------
@@ -190,7 +131,7 @@ class NonogramEnvironment:
                 self.streak[i] += 1
                 reward[i] = min(self.streak[i], self.cap)
                 reward[i] += 2 if self.solution[i, row, col] == val else -2
-                self.state[i, row, col] = self.solution[i, row, col]
+                self.state[i, row, col] = val
 
                 # bonuses for completing a row/column correctly
                 if all(self.state[i, row, c] != -1 for c in range(self.grid)) and np.array_equal(self.state[i, row], self.solution[i, row]):
@@ -211,17 +152,18 @@ class NonogramEnvironment:
 def load_checkpoint(agent, optim, directory="models"):
     ckpts = sorted(
         glob.glob(os.path.join(directory, "checkpoint_*.pth")),
-        key=lambda p: int(p.split("_")[-1].split(".")[0]),
+        key=lambda p: int(os.path.basename(p).split("_")[1].split(".")[0]),
         reverse=True,
     )
     if not ckpts:
-        log.warning("No checkpoints found.")
-        return None, None
+        raise FileNotFoundError("No trained checkpoint in " + directory)
     path = ckpts[0]
     log.info(f"Loading {path}")
-    ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt = read_checkpoint(path)
 
-    agent.net.load_state_dict(ckpt["model_state_dict"], strict=False)
+    state = {k.replace("_clue_transformer.", "_trans."): value
+             for k, value in ckpt["model_state_dict"].items()}
+    agent.net.load_state_dict(state, strict=True)
     optim.load_state_dict(ckpt["optimizer_state_dict"])
     return ckpt["clue_max_len"], ckpt["clue_dim"]
 
@@ -527,7 +469,8 @@ def run_gui_solver():
         if not done:
             gui.root.after(delay, step_solver)
         else:
-            gui.status_var.set("Puzzle Solved!")
+            solved = clues(state[0]) == clues(sols[0])
+            gui.status_var.set("Puzzle Solved!" if solved else "Unsolved after 25 moves")
             gui.progress["value"] = gui.progress["maximum"]
 
     gui.root.after(400, step_solver)
