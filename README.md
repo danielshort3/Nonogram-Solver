@@ -1,43 +1,34 @@
 # Nonogram Solver
 
-This repository contains a project aimed at solving Nonogram puzzles using a reinforcement learning approach. The project uses a deep learning model to predict the next moves in the Nonogram puzzle and includes helper functions for generating puzzles, calculating clues, and updating puzzle states.
+Can a learned policy solve a puzzle using only clues and its own guesses? The episode-52,000 checkpoint solved **0 of 1,000** distinct, uniquely solvable 5 × 5 boards when it had to commit to every move. It got 12,373 of 25,000 individual cells right (49.49%). Simple row and column deductions solved **986 of the same 1,000 puzzles** without guessing. I would start with those deductions and use exact search for the remaining boards.
 
-## Quick start
+## Reproduce the benchmark
 
-Open the [solver notebook](./nonogram_solver.ipynb) on GitHub. **Testing Main Execution** contains a saved example, including its clues and the agent's moves.
+Use Python 3.13 with NumPy 2.x and a current CPU build of PyTorch. The recorded run used NumPy 2.5.4 and PyTorch 2.15.0. No training or downloads are needed once the packages and repository are present.
 
-To generate a new puzzle on CPU, open the notebook in a Python kernel with NumPy. Run `import numpy as np` in a cell, then run the function definition under **Nonogram Generation**. Use this example in the next cell.
-
-```python
-np.random.seed(7)
-boards, row_clues, column_clues, _ = generate_unique_nonogram(5, 1, set())
-print(boards[0].shape, row_clues[0][0], column_clues[0][0])
+```bash
+python benchmark.py --seed 42 --boards 1000
+python -m unittest -v
 ```
 
-The output is `(5, 5) [1, 1, 1] [2]` for the board shape, first row clue and first column clue. The generator deduplicates completed grids. Different grids can share a clue set.
+The [recorded result](benchmark.json) includes hashes for the [checkpoint](models/checkpoint_52000.pth) and ordered solution grids. [The evaluator](benchmark.py) generated 1,368 binary boards with equal probabilities for filled and empty cells. It deduplicated clue sets and retained the first 1,000 with exactly one solution. The original training grids were not logged, so overlap with historical training cannot be ruled out.
 
-## Table of Contents
+| Method | Full boards solved | 95% Wilson interval |
+|---|---:|---:|
+| Greedy policy | 0 / 1,000 | 0%–0.383% |
+| Row and column deductions | 986 / 1,000 | 97.664%–99.164% |
+| Exact row search | 1,000 / 1,000 | 99.617%–100% |
 
-- [Introduction](#introduction)
-- [Pre-trained Model](#pre-trained-model)
-- [Solving Puzzles](#solving-puzzles)
-- [Quick start](#quick-start)
+The [policy](policy.py) combines a convolutional board encoder with two clue transformers. At each step it chooses the highest-scoring legal cell and value, masking cells it has already filled. It receives no correctness feedback. A solve requires matching every clue after 25 choices. The interval describes board-level sampling uncertainty for this fixed policy and generator. It does not cover training variation or larger puzzles.
 
-## Introduction
+The deduction baseline checks every consistent pattern for one row or column at a time. It fills a cell only when all remaining patterns agree and stops when a full pass changes nothing. This leaves 14 boards incomplete.
 
-This project aims to solve Nonogram puzzles using a reinforcement learning approach. The process involves generating unique Nonogram puzzles, training a model to solve them, and evaluating the model's performance. The project includes various helper functions for generating puzzles, calculating clues, saving and loading checkpoints, and more.
+The exact solver enumerates rows allowed by the run lengths. It abandons a partial grid as soon as a column prefix cannot lead to a legal column. The same search certifies uniqueness, making its perfect score a construction check. This comparison does not measure speed.
 
-## Pre-trained Model
+## Why the earlier demonstration could look successful
 
-The repository includes the following pre-trained model:
-- A model trained to solve Nonogram puzzles using a combination of convolutional neural networks (CNN) and transformers for handling clues.
+The [training notebook](nonogram_solver.ipynb) rewards guesses and reveals the correct cell to the agent after each first guess. Its historical trace illustrates that training environment. Reaching the move limit alone cannot establish an independent solve. The CPU benchmark uses the trained weights but withholds those corrections.
 
-The training checkpoint is [models/checkpoint_52000.pth](./models/checkpoint_52000.pth). The notebook's loader expects both model and optimizer state.
+The [desktop viewer](gui_solver.py) now uses the same greedy decoding as the benchmark and keeps incorrect guesses on the board. It checks the finished grid against the clues before displaying success. Run `python gui_solver.py` with Tk and ttkbootstrap installed. The viewer's interactive random generator can produce ambiguous clues. Use the benchmark for certified single-solution boards.
 
-## Solving Puzzles
-
-The Nonogram agent is trained using the Policy Gradient method. It selects actions based on the current state and clues, and the environment updates the puzzle state accordingly. The agent is rewarded based on the correctness of its guesses.
-
-The notebook's **Main Execution** starts a 100,000-episode training run. **Testing Main Execution** uses the earlier model and environment definitions and loads a checkpoint from `models/`. The full notebook imports PyTorch, NumPy, tqdm and TensorBoard.
-
-The separate [desktop solver](./gui_solver.py) starts with `python gui_solver.py` from the repository root and requires Tk, ttkbootstrap, NumPy and PyTorch. Its loader uses unrestricted pickle deserialization. Only run it with a checkpoint you trust.
+The [checkpoint reader](checkpoint.py) always uses restricted weights-only loading. Only the exact published digest enables the NumPy scalar types required by its historic reward lists. New notebook checkpoints save those lists as Python floats.
